@@ -5,29 +5,42 @@ REPO="kylebailey9/bailey-studio-mac"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 ZIP_NAME="BaileyStudio-macOS-arm64.zip"
 APP_NAME="Bailey Studio"
+CURL_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60)
+
+TMP_DIR=""
+STAGE=""
+OLD=""
+DEST=""
 
 fail() {
   echo "ERROR: $*" >&2
   exit 1
 }
 
+cleanup() {
+  if [ -n "$OLD" ] && [ -n "$DEST" ] && [ ! -e "$DEST" ] && [ -e "$OLD" ]; then
+    mv "$OLD" "$DEST" 2>/dev/null || true
+  fi
+  if [ -n "$TMP_DIR" ]; then rm -rf "$TMP_DIR" || true; fi
+  if [ -n "$STAGE" ]; then rm -rf "$STAGE" || true; fi
+  if [ -n "$OLD" ]; then rm -rf "$OLD" || true; fi
+  return 0
+}
+trap cleanup EXIT
+
 if [ "$(uname -s)" != "Darwin" ]; then
   fail "This installer is for macOS only."
 fi
-if [ "$(uname -m)" != "arm64" ]; then
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != "1" ]; then
   fail "Bailey Studio needs an Apple Silicon Mac (M1 or newer)."
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bailey-install.XXXXXX")"
-cleanup() {
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
 
 echo "Downloading Bailey Studio for macOS..."
-curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$TMP_DIR/$ZIP_NAME" "$BASE_URL/$ZIP_NAME" \
+curl -fL "${CURL_OPTS[@]}" -o "$TMP_DIR/$ZIP_NAME" "$BASE_URL/$ZIP_NAME" \
   || fail "Download failed. Check your internet connection and try again."
-curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$TMP_DIR/$ZIP_NAME.sha256" "$BASE_URL/$ZIP_NAME.sha256" \
+curl -fsSL "${CURL_OPTS[@]}" -o "$TMP_DIR/$ZIP_NAME.sha256" "$BASE_URL/$ZIP_NAME.sha256" \
   || fail "Could not download the checksum file."
 
 echo "Checking the download..."
@@ -67,11 +80,39 @@ else
   mkdir -p "$INSTALL_DIR"
 fi
 DEST="$INSTALL_DIR/$APP_NAME.app"
-rm -rf "$DEST"
-ditto "$APP_SRC" "$DEST"
-codesign --verify --deep --strict "$DEST" >/dev/null 2>&1 \
-  || fail "The installed app failed its signature check."
+STAGE="$INSTALL_DIR/.$APP_NAME.app.new.$$"
+OLD="$INSTALL_DIR/.$APP_NAME.app.old.$$"
+
+rm -rf "$STAGE" "$OLD"
+if ! ditto "$APP_SRC" "$STAGE"; then
+  rm -rf "$STAGE"
+  STAGE=""
+  fail "Could not copy the app to $INSTALL_DIR."
+fi
+if ! codesign --verify --deep --strict "$STAGE" >/dev/null 2>&1; then
+  rm -rf "$STAGE"
+  STAGE=""
+  fail "The copied app failed its signature check. The old app was not touched."
+fi
+
+if [ -e "$DEST" ]; then
+  mv "$DEST" "$OLD"
+fi
+if ! mv "$STAGE" "$DEST"; then
+  if [ -e "$OLD" ] && [ ! -e "$DEST" ]; then
+    mv "$OLD" "$DEST" 2>/dev/null || true
+  fi
+  OLD=""
+  fail "Could not put the app at $DEST. The old app was kept."
+fi
+STAGE=""
+rm -rf "$OLD" || true
+OLD=""
 
 echo "$APP_NAME is installed at: $DEST"
-echo "Open it from Applications or Launchpad."
+if [ "$INSTALL_DIR" = "/Applications" ]; then
+  echo "Open it from Applications or Launchpad."
+else
+  echo "Open it from $INSTALL_DIR."
+fi
 echo "MAC_APP_INSTALL_OK"
